@@ -1,0 +1,95 @@
+#!/usr/bin/python3 -I
+"""Read battery level and charge state from a HyperX Cloud III S Wireless headset.
+
+Talks to the headset's vendor HID interface (usage page 0x01C0, report 0x0C)
+through /dev/hidrawN using only the standard library. Protocol from the
+open-source HyperHeadset project (src/devices/cloud_iii_s_wireless.rs).
+
+Prints one JSON object, e.g.
+  {"present": true, "connected": true, "battery": 80, "charging": "discharging", "name": "HyperX Cloud III S"}
+  {"present": false}                                  # dongle not plugged in
+  {"present": true, "connected": false}               # dongle in, headset off
+  {"present": true, "error": "permission denied ..."} # udev rule missing
+"""
+import glob
+import json
+import os
+import select
+import sys
+import time
+
+VENDOR = "000003F0"
+PRODUCTS = {"000002CC", "000006BE"}
+VENDOR_PAGE = bytes([0x06, 0xC0, 0x01])  # Usage Page (0x01C0) in the report descriptor
+
+CMD_CONNECTED = 0x02
+CMD_BATTERY = 0x06
+CMD_CHARGE = 0x48
+CHARGE_STATES = {0: "discharging", 1: "charging", 2: "full"}
+
+
+def find_device():
+    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(os.path.join(node, "device", "uevent")) as f:
+                uevent = dict(l.strip().split("=", 1) for l in f if "=" in l)
+            _, vid, pid = uevent.get("HID_ID", "::").split(":")
+            if vid.upper() != VENDOR or pid.upper() not in PRODUCTS:
+                continue
+            with open(os.path.join(node, "device", "report_descriptor"), "rb") as f:
+                if VENDOR_PAGE not in f.read():
+                    continue
+            return "/dev/" + os.path.basename(node)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def query(fd, cmd, timeout=1.0):
+    packet = bytearray(64)
+    packet[0:6] = bytes([0x0C, 0x02, 0x03, 0x01, 0x00, cmd])
+    os.write(fd, bytes(packet))
+    deadline = time.monotonic() + timeout
+    while (left := deadline - time.monotonic()) > 0:
+        r, _, _ = select.select([fd], [], [], left)
+        if not r:
+            break
+        data = os.read(fd, 64)
+        if len(data) > 6 and data[0] == 0x0C and data[5] == cmd:
+            return None if data[6] == 0xFF else data[6]
+    return None
+
+
+def main():
+    path = find_device()
+    if not path:
+        return {"present": False}
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    except PermissionError:
+        return {"present": True, "error": f"permission denied on {path}; install the udev rule"}
+    try:
+        connected = query(fd, CMD_CONNECTED)
+        if connected is not None and connected != 2:
+            return {"present": True, "connected": False}
+        battery = query(fd, CMD_BATTERY)
+        if battery is None:
+            return {"present": True, "connected": False}
+        charge = query(fd, CMD_CHARGE)
+        return {
+            "present": True,
+            "connected": True,
+            "battery": battery,
+            "charging": CHARGE_STATES.get(charge, "unknown"),
+            "name": "HyperX Cloud III S",
+        }
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main()))
+    except Exception as e:  # never crash the bar
+        print(json.dumps({"present": True, "error": str(e)}))
+        sys.exit(0)
